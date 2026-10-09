@@ -1,259 +1,417 @@
-//! The TOON encoder. Works on `std.json.Value`; `reflect.zig` turns arbitrary Zig values into one.
+//! The TOON encoder over `std.json.Value`: object, tabular, keyed tabular, inline and list forms
+//! chosen from the value's shape, as SPEC.md section 9 requires. No trailing newline, no blank
+//! lines, no trailing spaces.
 const std = @import("std");
 const Value = std.json.Value;
+const ObjectMap = std.json.ObjectMap;
 const Allocator = std.mem.Allocator;
 const shared = @import("shared.zig");
-const Options = shared.Options;
+const number = @import("number.zig");
 
-pub const Error = Allocator.Error;
+pub const EncodeError = error{InvalidUtf8} || Allocator.Error;
 
-/// Encode `value`. The caller owns the returned bytes.
-pub fn encode(alloc: Allocator, value: Value, opts: Options) Error![]u8 {
-    var e = Encoder{ .alloc = alloc, .opts = opts };
-    errdefer e.out.deinit(alloc);
-    switch (value) {
-        .object => |o| {
-            try e.fields(&e.out, o, 0, null);
-            if (e.truncated) try e.out.appendSlice(alloc, "truncated: true\n");
-        },
-        .array => |a| {
-            try e.array(&e.out, null, a.items, 0, null);
-            if (e.truncated) try e.out.appendSlice(alloc, "truncated: true\n");
-        },
-        else => {
-            try e.primitive(&e.out, value);
-            try e.out.append(alloc, '\n');
-        },
-    }
-    return e.out.toOwnedSlice(alloc);
+const FieldNode = struct { name: []const u8, children: ?[]const FieldNode = null };
+
+/// Encode `value`; the caller owns the result.
+pub fn encode(gpa: Allocator, value: Value, opts: shared.EncodeOptions) EncodeError![]u8 {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    var e = Encoder{ .a = arena_state.allocator(), .opts = opts, .delim = opts.delimiter.char() };
+    try e.validate(value);
+    try e.rootValue(value);
+    return gpa.dupe(u8, e.out.items);
 }
 
 const Encoder = struct {
-    alloc: Allocator,
-    opts: Options,
+    a: Allocator,
+    opts: shared.EncodeOptions,
+    delim: u8,
     out: std.ArrayList(u8) = .empty,
-    truncated: bool = false,
+    lines: usize = 0,
 
-    fn delim(self: *const Encoder) u8 {
-        return self.opts.delimiter.char();
-    }
-
-    fn pad(self: *Encoder, w: *std.ArrayList(u8), level: usize, lead: ?[]const u8) Error!void {
-        if (lead) |l| return w.appendSlice(self.alloc, l);
-        try w.appendNTimes(self.alloc, ' ', level * self.opts.indent);
-    }
-
-    fn fields(self: *Encoder, w: *std.ArrayList(u8), obj: std.json.ObjectMap, level: usize, first_lead: ?[]const u8) Error!void {
-        var it = obj.iterator();
-        var first = true;
-        while (it.next()) |kv| {
-            try self.field(w, kv.key_ptr.*, kv.value_ptr.*, level, if (first) first_lead else null);
-            first = false;
-        }
-    }
-
-    fn field(self: *Encoder, w: *std.ArrayList(u8), key: []const u8, v: Value, level: usize, lead: ?[]const u8) Error!void {
+    // Strings and keys must be well-formed UTF-8: the analogue of the spec's unpaired-surrogate error.
+    fn validate(self: *Encoder, v: Value) EncodeError!void {
         switch (v) {
-            .array => |a| return self.array(w, key, a.items, level, lead),
+            .string => |s| if (!std.unicode.utf8ValidateSlice(s)) return error.InvalidUtf8,
+            .array => |arr| for (arr.items) |it| try self.validate(it),
             .object => |o| {
-                try self.pad(w, level, lead);
-                try self.writeKey(w, key);
-                try w.appendSlice(self.alloc, ":\n");
-                try self.fields(w, o, level + 1, null);
-            },
-            else => {
-                try self.pad(w, level, lead);
-                try self.writeKey(w, key);
-                try w.appendSlice(self.alloc, ": ");
-                try self.primitive(w, v);
-                try w.append(self.alloc, '\n');
-            },
-        }
-    }
-
-    fn bracket(self: *Encoder, w: *std.ArrayList(u8), n: usize) Error!void {
-        try w.append(self.alloc, '[');
-        if (self.opts.length_marker) try w.append(self.alloc, '#');
-        try w.print(self.alloc, "{d}", .{n});
-        switch (self.opts.delimiter) {
-            .comma => {},
-            .tab => try w.append(self.alloc, '\t'),
-            .pipe => try w.append(self.alloc, '|'),
-        }
-        try w.append(self.alloc, ']');
-    }
-
-    fn array(self: *Encoder, w: *std.ArrayList(u8), key: ?[]const u8, items: []const Value, level: usize, lead: ?[]const u8) Error!void {
-        if (items.len == 0) {
-            try self.pad(w, level, lead);
-            if (key) |k| try self.writeKey(w, k);
-            try self.bracket(w, 0);
-            try w.appendSlice(self.alloc, ":\n");
-            return;
-        }
-        var all_prim = true;
-        for (items) |it| switch (it) {
-            .array, .object => {
-                all_prim = false;
-                break;
+                var it = o.iterator();
+                while (it.next()) |kv| {
+                    if (!std.unicode.utf8ValidateSlice(kv.key_ptr.*)) return error.InvalidUtf8;
+                    try self.validate(kv.value_ptr.*);
+                }
             },
             else => {},
+        }
+    }
+
+    /// Start a new line at `depth`; the caller appends the content.
+    fn begin(self: *Encoder, depth: usize) Allocator.Error!void {
+        if (self.lines > 0) try self.out.append(self.a, '\n');
+        self.lines += 1;
+        try self.out.appendNTimes(self.a, ' ', depth * self.opts.indent_size);
+    }
+
+    fn put(self: *Encoder, s: []const u8) Allocator.Error!void {
+        try self.out.appendSlice(self.a, s);
+    }
+
+    // classification
+
+    fn isPrimitive(v: Value) bool {
+        return switch (v) {
+            .array, .object => false,
+            else => true,
         };
-        if (all_prim) {
-            try self.pad(w, level, lead);
-            if (key) |k| try self.writeKey(w, k);
-            try self.bracket(w, items.len);
-            try w.appendSlice(self.alloc, ": ");
-            for (items, 0..) |it, i| {
-                if (i > 0) try w.append(self.alloc, self.delim());
-                try self.primitive(w, it);
-            }
-            try w.append(self.alloc, '\n');
-            return;
-        }
-        const cols = try self.tabularColumns(items);
-        defer if (cols) |c| self.alloc.free(c);
-        // Rows are rendered first so a cut at a row boundary can write an honest count.
-        var body: std.ArrayList(u8) = .empty;
-        defer body.deinit(self.alloc);
-        var ends: std.ArrayList(usize) = .empty;
-        defer ends.deinit(self.alloc);
-        for (items) |it| {
-            if (cols) |c| {
-                try body.appendNTimes(self.alloc, ' ', (level + 1) * self.opts.indent);
-                for (c, 0..) |name, i| {
-                    if (i > 0) try body.append(self.alloc, self.delim());
-                    try self.primitive(&body, it.object.get(name).?);
-                }
-                try body.append(self.alloc, '\n');
-            } else {
-                try self.listItem(&body, it, level + 1);
-            }
-            try ends.append(self.alloc, body.items.len);
-        }
-        var keep: usize = items.len;
-        if (self.opts.max_bytes) |limit| if (w == &self.out) {
-            var hdr: usize = 64 + (if (key) |k| k.len else 0);
-            if (cols) |c| for (c) |name| {
-                hdr += name.len + 3;
-            };
-            while (keep > 1 and self.out.items.len + hdr + ends.items[keep - 1] > limit) keep -= 1;
-            if (keep < items.len) self.truncated = true;
-        };
-        try self.pad(w, level, lead);
-        if (key) |k| try self.writeKey(w, k);
-        try self.bracket(w, keep);
-        if (cols) |c| {
-            try w.append(self.alloc, '{');
-            for (c, 0..) |name, i| {
-                if (i > 0) try w.append(self.alloc, self.delim());
-                try self.writeKey(w, name);
-            }
-            try w.append(self.alloc, '}');
-        }
-        try w.appendSlice(self.alloc, ":\n");
-        try w.appendSlice(self.alloc, body.items[0..ends.items[keep - 1]]);
+    }
+    fn isEmptyObject(v: Value) bool {
+        return v == .object and v.object.count() == 0;
+    }
+    fn arrayOfPrimitives(items: []const Value) bool {
+        for (items) |it| if (!isPrimitive(it)) return false;
+        return true;
+    }
+    fn arrayOfArrays(items: []const Value) bool {
+        for (items) |it| if (it != .array) return false;
+        return true;
+    }
+    fn arrayOfObjects(items: []const Value) bool {
+        for (items) |it| if (it != .object) return false;
+        return true;
     }
 
-    /// Column names when every element is a non-empty object with the same keys and only
-    /// primitive values, in the first object's key order.
-    fn tabularColumns(self: *Encoder, items: []const Value) Error!?[][]const u8 {
-        if (items.len == 0 or items[0] != .object) return null;
-        const first = items[0].object;
-        const n = first.count();
-        if (n == 0) return null;
-        for (items) |it| {
-            if (it != .object) return null;
-            const o = it.object;
-            if (o.count() != n) return null;
-            var kit = first.iterator();
-            while (kit.next()) |kv| {
-                const other = o.get(kv.key_ptr.*) orelse return null;
-                switch (other) {
-                    .array, .object => return null,
-                    else => {},
-                }
-            }
-        }
-        const names = try self.alloc.alloc([]const u8, n);
-        var i: usize = 0;
-        var kit = first.iterator();
-        while (kit.next()) |kv| : (i += 1) names[i] = kv.key_ptr.*;
-        return names;
-    }
+    // primitives and keys
 
-    fn listItem(self: *Encoder, w: *std.ArrayList(u8), it: Value, level: usize) Error!void {
-        var lead: std.ArrayList(u8) = .empty;
-        defer lead.deinit(self.alloc);
-        try lead.appendNTimes(self.alloc, ' ', level * self.opts.indent);
-        switch (it) {
-            .object => |o| {
-                if (o.count() == 0) {
-                    try w.appendSlice(self.alloc, lead.items);
-                    try w.appendSlice(self.alloc, "-\n");
-                    return;
-                }
-                try lead.appendSlice(self.alloc, "- ");
-                try self.fields(w, o, level + 1, lead.items);
-            },
-            .array => |a| {
-                try lead.appendSlice(self.alloc, "- ");
-                try self.array(w, null, a.items, level + 1, lead.items);
-            },
-            else => {
-                try w.appendSlice(self.alloc, lead.items);
-                try w.appendSlice(self.alloc, "- ");
-                try self.primitive(w, it);
-                try w.append(self.alloc, '\n');
-            },
-        }
-    }
-
-    fn writeKey(self: *Encoder, w: *std.ArrayList(u8), k: []const u8) Error!void {
-        if (shared.isIdentifier(k)) return w.appendSlice(self.alloc, k);
-        try self.quoted(w, k);
-    }
-
-    fn primitive(self: *Encoder, w: *std.ArrayList(u8), v: Value) Error!void {
+    fn primitive(self: *Encoder, v: Value) Allocator.Error!void {
         switch (v) {
-            .null => try w.appendSlice(self.alloc, "null"),
-            .bool => |b| try w.appendSlice(self.alloc, if (b) "true" else "false"),
-            .integer => |i| try w.print(self.alloc, "{d}", .{i}),
-            .float => |f| try self.float(w, f),
+            .null => try self.put("null"),
+            .bool => |b| try self.put(if (b) "true" else "false"),
+            .integer => |i| try self.out.print(self.a, "{d}", .{i}),
+            .float => |f| try self.float(f),
             .number_string => |s| {
-                if (shared.isNumberLike(s) and std.mem.indexOfAny(u8, s, "eE") == null) {
-                    try w.appendSlice(self.alloc, s);
-                } else {
-                    const f = std.fmt.parseFloat(f64, s) catch return w.appendSlice(self.alloc, "null");
-                    try self.float(w, f);
-                }
+                const f = std.fmt.parseFloat(f64, s) catch return self.put("null");
+                try self.float(f);
             },
-            .string => |s| {
-                if (shared.needsQuote(s, self.delim())) return self.quoted(w, s);
-                try w.appendSlice(self.alloc, s);
-            },
+            .string => |s| try self.string(s),
             .array, .object => unreachable,
         }
     }
 
-    fn float(self: *Encoder, w: *std.ArrayList(u8), f: f64) Error!void {
-        if (std.math.isNan(f) or std.math.isInf(f)) return w.appendSlice(self.alloc, "null");
-        if (f == 0) return w.append(self.alloc, '0'); // also folds -0
-        try w.print(self.alloc, "{d}", .{f});
+    fn float(self: *Encoder, f: f64) Allocator.Error!void {
+        if (!std.math.isFinite(f)) return self.put("null");
+        if (f == 0) return self.put("0"); // also folds -0
+        try number.appendFloat(&self.out, self.a, f);
     }
 
-    fn quoted(self: *Encoder, w: *std.ArrayList(u8), s: []const u8) Error!void {
-        try w.append(self.alloc, '"');
-        for (s) |c| switch (c) {
-            '\\' => try w.appendSlice(self.alloc, "\\\\"),
-            '"' => try w.appendSlice(self.alloc, "\\\""),
-            '\n' => try w.appendSlice(self.alloc, "\\n"),
-            '\r' => try w.appendSlice(self.alloc, "\\r"),
-            '\t' => try w.appendSlice(self.alloc, "\\t"),
-            // The format has no other escapes; a stray control byte becomes a space.
-            0...8, 11, 12, 14...31, 127 => try w.append(self.alloc, ' '),
-            else => try w.append(self.alloc, c),
-        };
-        try w.append(self.alloc, '"');
+    fn string(self: *Encoder, s: []const u8) Allocator.Error!void {
+        if (shared.isSafeUnquoted(s, self.delim)) return self.put(s);
+        try self.quoted(s);
+    }
+
+    fn quoted(self: *Encoder, s: []const u8) Allocator.Error!void {
+        try self.out.append(self.a, '"');
+        try shared.appendEscaped(&self.out, self.a, s);
+        try self.out.append(self.a, '"');
+    }
+
+    fn key(self: *Encoder, k: []const u8) Allocator.Error!void {
+        if (shared.isValidUnquotedKey(k)) return self.put(k);
+        try self.quoted(k);
+    }
+
+    fn joinPrimitives(self: *Encoder, values: []const Value) Allocator.Error!void {
+        for (values, 0..) |v, i| {
+            if (i > 0) try self.out.append(self.a, self.delim);
+            try self.primitive(v);
+        }
+    }
+
+    // headers
+
+    fn header(self: *Encoder, key_opt: ?[]const u8, length: usize, fields: ?[]const FieldNode, keyed: bool) Allocator.Error!void {
+        if (key_opt) |k| try self.key(k);
+        try self.out.print(self.a, "[{d}", .{length});
+        if (keyed) try self.out.append(self.a, ':');
+        if (self.delim != ',') try self.out.append(self.a, self.delim);
+        try self.out.append(self.a, ']');
+        if (fields) |f| {
+            try self.out.append(self.a, '{');
+            try self.fieldSegment(f);
+            try self.out.append(self.a, '}');
+        }
+        try self.out.append(self.a, ':');
+    }
+
+    fn fieldSegment(self: *Encoder, fields: []const FieldNode) Allocator.Error!void {
+        for (fields, 0..) |f, i| {
+            if (i > 0) try self.out.append(self.a, self.delim);
+            try self.key(f.name);
+            if (f.children) |c| {
+                try self.out.append(self.a, '{');
+                try self.fieldSegment(c);
+                try self.out.append(self.a, '}');
+            }
+        }
+    }
+
+    // tabular detection
+
+    fn extractTabularFields(self: *Encoder, rows: []const Value) Allocator.Error!?[]const FieldNode {
+        if (rows.len == 0) return null;
+        const first = rows[0].object;
+        const n = first.count();
+        if (n == 0) return null;
+        for (rows) |row| {
+            const o = row.object;
+            if (o.count() != n) return null;
+            var it = first.iterator();
+            while (it.next()) |kv| if (!o.contains(kv.key_ptr.*)) return null;
+        }
+        var nodes: std.ArrayList(FieldNode) = .empty;
+        var it = first.iterator();
+        while (it.next()) |kv| {
+            const name = kv.key_ptr.*;
+            const column = try self.a.alloc(Value, rows.len);
+            for (rows, 0..) |row, i| column[i] = row.object.get(name).?;
+            const node = (try self.classifyColumn(name, column)) orelse return null;
+            try nodes.append(self.a, node);
+        }
+        return nodes.items;
+    }
+
+    fn classifyColumn(self: *Encoder, name: []const u8, values: []const Value) Allocator.Error!?FieldNode {
+        if (arrayOfPrimitives(values)) return .{ .name = name };
+        for (values) |v| if (v != .object or v.object.count() == 0) return null;
+        const children = (try self.extractTabularFields(values)) orelse return null;
+        return .{ .name = name, .children = children };
+    }
+
+    fn extractKeyedTabularFields(self: *Encoder, obj: ObjectMap) Allocator.Error!?[]const FieldNode {
+        if (obj.count() < 2) return null;
+        const vals = obj.values();
+        for (vals) |v| if (v != .object or v.object.count() == 0) return null;
+        return self.extractTabularFields(vals);
+    }
+
+    fn collectLeaves(self: *Encoder, row: ObjectMap, fields: []const FieldNode, leaves: *std.ArrayList(Value)) Allocator.Error!void {
+        for (fields) |f| {
+            const v = row.get(f.name).?;
+            if (f.children) |c| {
+                try self.collectLeaves(v.object, c, leaves);
+            } else try leaves.append(self.a, v);
+        }
+    }
+
+    fn rowLeaves(self: *Encoder, row: ObjectMap, fields: []const FieldNode) Allocator.Error![]const Value {
+        var leaves: std.ArrayList(Value) = .empty;
+        try self.collectLeaves(row, fields, &leaves);
+        return leaves.items;
+    }
+
+    // document
+
+    fn rootValue(self: *Encoder, v: Value) Allocator.Error!void {
+        switch (v) {
+            .array => |arr| try self.arrayLines(null, arr.items, 0),
+            .object => |o| {
+                if (try self.extractKeyedTabularFields(o)) |fields| return self.keyedObjectLines(null, o, fields, 0);
+                try self.objectLines(o, 0);
+            },
+            else => {
+                // Unquoted, a leading U+FEFF would be read as the byte-order mark and stripped.
+                if (v == .string and std.mem.startsWith(u8, v.string, "\u{feff}")) {
+                    try self.begin(0);
+                    return self.quoted(v.string);
+                }
+                const before = self.out.items.len;
+                try self.begin(0);
+                try self.primitive(v);
+                _ = before;
+            },
+        }
+    }
+
+    fn objectLines(self: *Encoder, o: ObjectMap, depth: usize) Allocator.Error!void {
+        var it = o.iterator();
+        while (it.next()) |kv| try self.keyValueLines(kv.key_ptr.*, kv.value_ptr.*, depth);
+    }
+
+    fn keyValueLines(self: *Encoder, k: []const u8, v: Value, depth: usize) Allocator.Error!void {
+        switch (v) {
+            .array => |arr| try self.arrayLines(k, arr.items, depth),
+            .object => |o| {
+                if (try self.extractKeyedTabularFields(o)) |fields| return self.keyedObjectLines(k, o, fields, depth);
+                try self.begin(depth);
+                try self.key(k);
+                try self.put(":");
+                if (o.count() > 0) try self.objectLines(o, depth + 1);
+            },
+            else => {
+                try self.begin(depth);
+                try self.key(k);
+                try self.put(": ");
+                try self.primitive(v);
+            },
+        }
+    }
+
+    fn keyedObjectLines(self: *Encoder, k: ?[]const u8, o: ObjectMap, fields: []const FieldNode, depth: usize) Allocator.Error!void {
+        try self.begin(depth);
+        try self.header(k, o.count(), fields, true);
+        try self.keyedEntryRows(o, fields, depth + 1);
+    }
+
+    fn keyedEntryRows(self: *Encoder, o: ObjectMap, fields: []const FieldNode, depth: usize) Allocator.Error!void {
+        var it = o.iterator();
+        while (it.next()) |kv| {
+            const leaves = try self.rowLeaves(kv.value_ptr.object, fields);
+            try self.begin(depth);
+            try self.key(kv.key_ptr.*);
+            try self.put(": ");
+            try self.joinPrimitives(leaves);
+        }
+    }
+
+    fn arrayLines(self: *Encoder, k: ?[]const u8, items: []const Value, depth: usize) Allocator.Error!void {
+        if (items.len == 0) {
+            try self.begin(depth);
+            if (k) |kk| {
+                try self.key(kk);
+                try self.put(": []");
+            } else try self.put("[]");
+            return;
+        }
+        if (arrayOfPrimitives(items)) {
+            try self.begin(depth);
+            return self.inlineArray(k, items);
+        }
+        if (arrayOfArrays(items)) {
+            var all_prim = true;
+            for (items) |it| if (!arrayOfPrimitives(it.array.items)) {
+                all_prim = false;
+                break;
+            };
+            if (all_prim) {
+                try self.begin(depth);
+                try self.header(k, items.len, null, false);
+                for (items) |it| {
+                    try self.begin(depth + 1);
+                    try self.put("- ");
+                    try self.inlineArray(null, it.array.items);
+                }
+                return;
+            }
+        }
+        if (arrayOfObjects(items)) {
+            if (try self.extractTabularFields(items)) |fields| {
+                try self.begin(depth);
+                try self.header(k, items.len, fields, false);
+                return self.tabularRows(items, fields, depth + 1);
+            }
+        }
+        try self.mixedArray(k, items, depth);
+    }
+
+    fn inlineArray(self: *Encoder, k: ?[]const u8, values: []const Value) Allocator.Error!void {
+        try self.header(k, values.len, null, false);
+        if (values.len == 0) return;
+        try self.put(" ");
+        try self.joinPrimitives(values);
+    }
+
+    fn tabularRows(self: *Encoder, rows: []const Value, fields: []const FieldNode, depth: usize) Allocator.Error!void {
+        for (rows) |row| {
+            const leaves = try self.rowLeaves(row.object, fields);
+            try self.begin(depth);
+            try self.joinPrimitives(leaves);
+        }
+    }
+
+    fn mixedArray(self: *Encoder, k: ?[]const u8, items: []const Value, depth: usize) Allocator.Error!void {
+        try self.begin(depth);
+        try self.header(k, items.len, null, false);
+        for (items) |it| try self.listItemValue(it, depth + 1);
+    }
+
+    fn objectAsListItem(self: *Encoder, obj: ObjectMap, depth: usize) Allocator.Error!void {
+        if (obj.count() == 0) {
+            try self.begin(depth);
+            return self.put("-");
+        }
+        const keys = obj.keys();
+        const vals = obj.values();
+        const first_key = keys[0];
+        const first = vals[0];
+
+        if (first == .array and first.array.items.len > 0 and arrayOfObjects(first.array.items)) {
+            if (try self.extractTabularFields(first.array.items)) |fields| {
+                try self.begin(depth);
+                try self.put("- ");
+                try self.header(first_key, first.array.items.len, fields, false);
+                try self.tabularRows(first.array.items, fields, depth + 2);
+                return self.restFields(obj, depth + 1);
+            }
+        }
+        if (first == .object) {
+            if (try self.extractKeyedTabularFields(first.object)) |fields| {
+                try self.begin(depth);
+                try self.put("- ");
+                try self.header(first_key, first.object.count(), fields, true);
+                try self.keyedEntryRows(first.object, fields, depth + 2);
+                return self.restFields(obj, depth + 1);
+            }
+        }
+
+        try self.begin(depth);
+        try self.put("- ");
+        try self.key(first_key);
+        switch (first) {
+            .array => |arr| {
+                if (arr.items.len == 0) {
+                    try self.put(": []");
+                } else if (arrayOfPrimitives(arr.items)) {
+                    try self.inlineArray(null, arr.items);
+                } else {
+                    try self.header(null, arr.items.len, null, false);
+                    for (arr.items) |it| try self.listItemValue(it, depth + 2);
+                }
+            },
+            .object => |o| {
+                try self.put(":");
+                if (o.count() > 0) try self.objectLines(o, depth + 2);
+            },
+            else => {
+                try self.put(": ");
+                try self.primitive(first);
+            },
+        }
+        try self.restFields(obj, depth + 1);
+    }
+
+    fn restFields(self: *Encoder, obj: ObjectMap, depth: usize) Allocator.Error!void {
+        const keys = obj.keys();
+        const vals = obj.values();
+        for (keys[1..], vals[1..]) |k, v| try self.keyValueLines(k, v, depth);
+    }
+
+    fn listItemValue(self: *Encoder, v: Value, depth: usize) Allocator.Error!void {
+        switch (v) {
+            .array => |arr| {
+                try self.begin(depth);
+                try self.put("- ");
+                if (arrayOfPrimitives(arr.items)) {
+                    try self.inlineArray(null, arr.items);
+                } else {
+                    try self.header(null, arr.items.len, null, false);
+                    for (arr.items) |it| try self.listItemValue(it, depth + 1);
+                }
+            },
+            .object => |o| try self.objectAsListItem(o, depth),
+            else => {
+                try self.begin(depth);
+                try self.put("- ");
+                try self.primitive(v);
+            },
+        }
     }
 };

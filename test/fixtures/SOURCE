@@ -1,0 +1,6 @@
+Vendored from https://github.com/toon-format/spec
+  commit  d09c3d33e37389345a74bd96981eb96dd9be6c5e
+  tag     chore: release v4.4.0 (spec version 4.4, 2026-10-08)
+  path    tests/fixtures/{encode,decode}/*.json and tests/fixtures.schema.json
+License: MIT, Copyright (c) 2025-PRESENT Johann Schopplich (see LICENSE in this directory).
+The files are unmodified.

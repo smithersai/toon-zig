@@ -6,7 +6,7 @@ const Allocator = std.mem.Allocator;
 
 /// Build a `Value` tree for `v` in `arena`. Strings are referenced, not copied.
 ///
-/// - structs become objects, fields in declaration order
+/// - structs become objects, fields in declaration order; tuples become arrays
 /// - tagged unions become a one-key object `{ tag: payload }`
 /// - enums become their tag name; error values their error name
 /// - optionals are the payload or null; `void` is null
@@ -47,6 +47,12 @@ pub fn toValue(arena: Allocator, v: anytype) Allocator.Error!Value {
         },
         .@"struct" => |s| {
             if (@hasDecl(T, "toonValue")) return v.toonValue(arena);
+            if (s.is_tuple) {
+                var arr = std.json.Array.init(arena);
+                try arr.ensureTotalCapacity(s.fields.len);
+                inline for (s.fields) |f| arr.appendAssumeCapacity(try toValue(arena, @field(v, f.name)));
+                return .{ .array = arr };
+            }
             var obj = std.json.ObjectMap.empty;
             inline for (s.fields) |f| {
                 if (f.type == void) continue;

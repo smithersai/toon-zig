@@ -1,0 +1,265 @@
+//! Behaviour the spec's JSON fixtures cannot express (host values, raw bytes) plus a round-trip
+//! fuzz over generated values.
+const std = @import("std");
+const toon = @import("root.zig");
+const testing = std.testing;
+
+fn enc(v: anytype, opts: toon.EncodeOptions) ![]u8 {
+    return toon.encodeAlloc(testing.allocator, v, opts);
+}
+
+test "reflection: structs, enums, optionals, unions, slices, arrays" {
+    const Kind = enum { warrior, mage };
+    const Item = struct { code: []const u8, qty: u32 };
+    const Shape = union(enum) { circle: f64, name: []const u8 };
+    const Doc = struct {
+        id: u64,
+        kind: Kind,
+        nick: ?[]const u8,
+        gone: ?u8 = null,
+        items: []const Item,
+        tags: [2][]const u8,
+        shape: Shape,
+        ok: bool,
+        nothing: []const u8 = &.{},
+        none: []const Item = &.{},
+    };
+    const doc = Doc{
+        .id = 7,
+        .kind = .mage,
+        .nick = "Ada",
+        .items = &.{ .{ .code = "hp1", .qty = 3 }, .{ .code = "mp1", .qty = 1 } },
+        .tags = .{ "a", "b" },
+        .shape = .{ .circle = 1.5 },
+        .ok = true,
+    };
+    const got = try enc(doc, .{});
+    defer testing.allocator.free(got);
+    try testing.expectEqualStrings(
+        \\id: 7
+        \\kind: mage
+        \\nick: Ada
+        \\gone: null
+        \\items[2]{code,qty}:
+        \\  hp1,3
+        \\  mp1,1
+        \\tags[2]: a,b
+        \\shape:
+        \\  circle: 1.5
+        \\ok: true
+        \\nothing: ""
+        \\none: []
+    , got);
+}
+
+test "reflection: a toonValue method overrides the mapping" {
+    const Id = struct {
+        n: u32,
+        pub fn toonValue(self: @This(), arena: std.mem.Allocator) std.mem.Allocator.Error!toon.Value {
+            return .{ .string = try std.fmt.allocPrint(arena, "id-{d}", .{self.n}) };
+        }
+    };
+    const got = try enc(.{ .who = Id{ .n = 9 } }, .{});
+    defer testing.allocator.free(got);
+    try testing.expectEqualStrings("who: id-9", got);
+}
+
+test "writer output equals allocator output" {
+    var aw: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer aw.deinit();
+    try toon.encodeTo(&aw.writer, testing.allocator, .{ .a = 1, .b = .{ 1, 2 } }, .{});
+    try testing.expectEqualStrings("a: 1\nb[2]: 1,2", aw.written());
+}
+
+test "host numbers: -0, NaN and infinities, exponents, big integers" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var obj = std.json.ObjectMap.empty;
+    try obj.put(a, "neg0", .{ .float = -0.0 });
+    try obj.put(a, "nan", .{ .float = std.math.nan(f64) });
+    try obj.put(a, "inf", .{ .float = std.math.inf(f64) });
+    try obj.put(a, "ninf", .{ .float = -std.math.inf(f64) });
+    try obj.put(a, "million", .{ .float = 1e6 });
+    try obj.put(a, "tiny", .{ .float = 1e-7 });
+    try obj.put(a, "huge", .{ .float = 1e21 });
+    try obj.put(a, "edge", .{ .float = 1e-6 });
+    try obj.put(a, "big", .{ .number_string = "123456789012345678901234567890" });
+    try obj.put(a, "max", .{ .integer = std.math.maxInt(i64) });
+    const got = try toon.encodeValueAlloc(a, .{ .object = obj }, .{});
+    try testing.expectEqualStrings(
+        \\neg0: 0
+        \\nan: null
+        \\inf: null
+        \\ninf: null
+        \\million: 1000000
+        \\tiny: 1e-7
+        \\huge: 1e+21
+        \\edge: 0.000001
+        \\big: 1.2345678901234568e+29
+        \\max: 9223372036854775807
+    , got);
+}
+
+test "decoded numbers: exponent forms, leading zeros stay strings, out of range stays a string" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const v = try toon.decode(a, "a: 1.5000\nb: -1E+03\nc: 0e1\nd: -0\ne: 05\nf: 1e999\ng: .5\nh: 0x10\ni: 1_000", .{});
+    const o = v.object;
+    try testing.expect(toon.eql(o.get("a").?, .{ .float = 1.5 }));
+    try testing.expect(toon.eql(o.get("b").?, .{ .integer = -1000 }));
+    try testing.expect(toon.eql(o.get("c").?, .{ .integer = 0 }));
+    try testing.expect(toon.eql(o.get("d").?, .{ .integer = 0 }));
+    for ([_][]const u8{ "e", "f", "g", "h", "i" }) |k| try testing.expect(o.get(k).? == .string);
+}
+
+test "ill-formed UTF-8 is an error on both sides, never U+FFFD" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try testing.expectError(error.InvalidUtf8, toon.encodeValueAlloc(a, .{ .string = "a\xffb" }, .{}));
+    var obj = std.json.ObjectMap.empty;
+    try obj.put(a, "k\xc3", .{ .integer = 1 });
+    try testing.expectError(error.InvalidUtf8, toon.encodeValueAlloc(a, .{ .object = obj }, .{}));
+    try testing.expectError(error.InvalidUtf8, toon.decode(a, "a: \xc3(", .{}));
+    try testing.expectError(error.InvalidUtf8, toon.decode(a, "a: \xed\xa0\x80", .{ .strict = false }));
+}
+
+test "keys with no special meaning, __proto__ included, are plain entries" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const v = try toon.decode(a, "__proto__: 1\nconstructor: 2\nprototype: 3", .{});
+    try testing.expectEqual(@as(usize, 3), v.object.count());
+    try testing.expect(v.object.get("__proto__") != null);
+    const back = try toon.encodeValueAlloc(a, v, .{});
+    try testing.expectEqualStrings("__proto__: 1\nconstructor: 2\nprototype: 3", back);
+}
+
+test "a diagnostic names the line" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var d: toon.Diagnostic = .{};
+    try testing.expectError(error.Syntax, toon.decodeDiag(arena.allocator(), "a: 1\nb[2]: x", .{}, &d));
+    try testing.expectEqual(@as(usize, 2), d.line);
+    try testing.expect(d.message.len > 0);
+}
+
+test "nesting beyond max_depth is refused, not recursed into" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var text: std.ArrayList(u8) = .empty;
+    for (0..300) |i| {
+        try text.appendNTimes(a, ' ', i * 2);
+        try text.appendSlice(a, "k:\n");
+    }
+    try testing.expectError(error.Syntax, toon.decode(a, text.items, .{}));
+}
+
+fn genString(r: std.Random, a: std.mem.Allocator) ![]const u8 {
+    const pool = [_][]const u8{ "a", "b", "Z", "0", "9", " ", ",", ":", "\"", "\\", "[", "]", "{", "}", "-", "|", "\n", "\t", ".", "#", "_", "é", "日", "🙂", "\r", "\x01" };
+    const specials = [_][]const u8{ "true", "false", "null", "42", "-1", "1.5", "007", "- x", "-", "", "[]", "#c", "1e5", " x", "x ", "a,b", "a|b", "a\tb" };
+    if (r.uintLessThan(u8, 5) == 0) return specials[r.uintLessThan(usize, specials.len)];
+    var s: std.ArrayList(u8) = .empty;
+    const n = r.uintLessThan(usize, 6);
+    for (0..n) |_| try s.appendSlice(a, pool[r.uintLessThan(usize, pool.len)]);
+    return s.items;
+}
+
+fn genKey(r: std.Random, a: std.mem.Allocator, i: usize) ![]const u8 {
+    if (r.uintLessThan(u8, 6) == 0) return genString(r, a);
+    return std.fmt.allocPrint(a, "k{d}", .{i});
+}
+
+fn genPrimitive(r: std.Random, a: std.mem.Allocator) !toon.Value {
+    return switch (r.uintLessThan(u8, 6)) {
+        0 => .null,
+        1 => .{ .bool = r.boolean() },
+        2 => .{ .integer = r.int(i32) },
+        3 => .{ .float = @as(f64, @floatFromInt(r.int(i16))) / 8.0 },
+        4 => .{ .float = @as(f64, @floatFromInt(r.int(i32))) * std.math.pow(f64, 10, @floatFromInt(r.intRangeAtMost(i32, -30, 30))) },
+        else => .{ .string = try genString(r, a) },
+    };
+}
+
+fn genUniform(r: std.Random, a: std.mem.Allocator, rows: usize, depth: usize) !std.json.Array {
+    // rows sharing one shape, with nested groups: the case the tabular forms exist for
+    const cols = 1 + r.uintLessThan(usize, 3);
+    var names: std.ArrayList([]const u8) = .empty;
+    var nested: std.ArrayList(bool) = .empty;
+    for (0..cols) |c| {
+        try names.append(a, try std.fmt.allocPrint(a, "c{d}", .{c}));
+        try nested.append(a, depth < 2 and r.uintLessThan(u8, 4) == 0);
+    }
+    var arr = std.json.Array.init(a);
+    for (0..rows) |_| {
+        var o = std.json.ObjectMap.empty;
+        for (names.items, nested.items) |nm, is_nested| {
+            if (is_nested) {
+                const sub = try genUniform(r, a, 1, depth + 1);
+                try o.put(a, nm, sub.items[0]);
+            } else try o.put(a, nm, try genPrimitive(r, a));
+        }
+        try arr.append(.{ .object = o });
+    }
+    return arr;
+}
+
+fn genValue(r: std.Random, a: std.mem.Allocator, depth: usize) !toon.Value {
+    const kinds: u8 = if (depth >= 4) 1 else 8;
+    switch (r.uintLessThan(u8, kinds)) {
+        0 => return genPrimitive(r, a),
+        1, 2 => {
+            var arr = std.json.Array.init(a);
+            for (0..r.uintLessThan(usize, 5)) |_| try arr.append(try genValue(r, a, depth + 1));
+            return .{ .array = arr };
+        },
+        3 => return .{ .array = try genUniform(r, a, 1 + r.uintLessThan(usize, 4), 0) },
+        4 => {
+            // an object of uniform objects: the keyed tabular form
+            const entries = try genUniform(r, a, 2 + r.uintLessThan(usize, 3), 0);
+            var o = std.json.ObjectMap.empty;
+            for (entries.items, 0..) |e, i| try o.put(a, try std.fmt.allocPrint(a, "e{d}", .{i}), e);
+            return .{ .object = o };
+        },
+        else => {
+            var o = std.json.ObjectMap.empty;
+            for (0..r.uintLessThan(usize, 4)) |i| try o.put(a, try genKey(r, a, i), try genValue(r, a, depth + 1));
+            return .{ .object = o };
+        },
+    }
+}
+
+test "round trip over generated values, every delimiter and indent" {
+    var prng = std.Random.DefaultPrng.init(0x7001);
+    const r = prng.random();
+    for (0..4000) |n| {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const v = try genValue(r, a, 0);
+        const eo: toon.EncodeOptions = .{
+            .delimiter = switch (n % 3) {
+                0 => .comma,
+                1 => .tab,
+                else => .pipe,
+            },
+            .indent_size = if (n % 7 == 0) 4 else 2,
+        };
+        const text = try toon.encodeValueAlloc(a, v, eo);
+        const back = toon.decode(a, text, .{ .indent_size = eo.indent_size }) catch |e| {
+            std.debug.print("decode {s} failed on:\n{s}\n", .{ @errorName(e), text });
+            return e;
+        };
+        if (!toon.eql(v, back)) {
+            std.debug.print("round trip differs:\n{s}\n", .{text});
+            return error.TestUnexpectedResult;
+        }
+        // the encoder never emits a trailing newline, blank line or trailing space
+        try testing.expect(text.len == 0 or text[text.len - 1] != '\n');
+        try testing.expect(std.mem.indexOf(u8, text, "\n\n") == null);
+        try testing.expect(std.mem.indexOf(u8, text, " \n") == null);
+    }
+}
