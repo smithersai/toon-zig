@@ -1,98 +1,140 @@
-# toon
+# toon-zig
 
-TOON (Token-Oriented Object Notation) for Zig. A compact, indentation-based text format for handing
-structured data to language models: objects are `key: value` lines, and an array of uniform flat
-objects collapses to one header plus comma-separated rows, so repeated keys are paid for once.
+Encode Zig and JSON values as Token-Oriented Object Notation (TOON) and
+decode TOON 4.4 documents. Uniform records can share a header instead of
+repeating the same keys on every row.
 
+This is the Smithers fork of [jaenster/toon](https://github.com/jaenster/toon/tree/b4c498811f10c152f0c00e859221219c613a3b34).
+It keeps the 4.4 format by default and adds an encoder option for consumers
+of [@toon-format/toon 2.3.1](https://www.npmjs.com/package/@toon-format/toon/v/2.3.1).
+
+## Try the encoder
+
+Use Git and Zig 0.17.1 on Linux x86-64 with a writable Zig cache. The
+library and native tests need no external packages or services after cloning.
+
+```sh
+git clone https://github.com/smithersai/toon-zig.git
+cd toon-zig
+zig build example
+zig build test --summary all
 ```
-user:
-  id: 123
-  name: Ada
-  tags[2]: reading,gaming
-items[2]{sku,qty,price}:
-  A1,2,9.99
-  B2,1,14.5
+
+The [example](examples/demo.zig) selects the npm encoder and prints the
+following three lines to standard error. The tests exercise both the
+native API and the upstream [4.4 fixtures](test/fixtures/SOURCE).
+
+```text
+[2]{name,done}:
+  build,true
+  #review,false
 ```
 
-Zig 0.16, no dependencies.
+## Use the default format from a consumer
 
-## Use
-
-`build.zig.zon`:
+Create a new directory beside `toon-zig`, enter it and run `zig init`.
+Add the following entry inside `.dependencies` in `build.zig.zon`.
 
 ```zig
-.dependencies = .{
-    .toon = .{ .url = "git+https://github.com/jaenster/toon#<commit>", .hash = "..." },
-},
+.toon = .{ .path = "../toon-zig" },
 ```
 
-`build.zig`:
+After the declaration of `exe` in `build.zig`, add the module.
 
 ```zig
-const toon = b.dependency("toon", .{ .target = target, .optimize = optimize });
-exe.root_module.addImport("toon", toon.module("toon"));
+const dep = b.dependency("toon", .{ .target = target, .optimize = optimize });
+exe.root_module.addImport("toon", dep.module("toon"));
 ```
 
+Replace `src/main.zig` with this program.
+
 ```zig
+const std = @import("std");
 const toon = @import("toon");
 
-// any Zig value, by comptime reflection
-const text = try toon.encodeAlloc(alloc, .{ .id = 1, .tags = &.{ "a", "b" } }, .{});
-defer alloc.free(text);
-
-// a std.json.Value
-const text2 = try toon.encodeValueAlloc(alloc, json_value, .{ .delimiter = .tab });
-
-// to a writer
-try toon.encodeTo(writer, alloc, my_struct, .{});
-
-// and back (all allocations go to the arena)
-const value = try toon.decode(arena, text, .{});
+pub fn main(init: std.process.Init) !void {
+    const text = try toon.encodeAlloc(init.gpa, .{ .name = "test", .done = true }, .{});
+    defer init.gpa.free(text);
+    const value = try toon.decode(init.arena.allocator(), text, .{});
+    if (!value.object.get("done").?.bool) return error.MissingResult;
+    std.debug.print("{s}\n", .{text});
+}
 ```
 
-### What reflection maps
+Run `zig build run`. The result on standard error should be
 
-- structs: objects, fields in declaration order (`void` fields skipped; a `toonValue(arena)` method overrides)
-- tagged unions: a one-key object `{ tag: payload }`
-- enums and errors: their name; optionals: payload or `null`; `void`: `null`
-- `[]const u8` and `[N]u8`: strings; other slices and arrays: arrays
-- integers beyond `i64`: written as exact decimal text
+```text
+name: test
+done: true
+```
 
-### Options
+If the module cannot be found, check the sibling directory name and the
+two occurrences of `"toon"` on the import line. If reflection fails to
+compile, check `zig version` before changing the example.
 
-|Option|Default|Meaning|
-|-|-|-|
-|`indent`|`2`|spaces per level|
-|`delimiter`|`.comma`|`.comma`, `.tab` or `.pipe`; a non-comma delimiter is announced in the bracket (`[3\|]`)|
-|`length_marker`|`false`|`[#3]` instead of `[3]`|
-|`max_bytes`|`null`|cut arrays at a row boundary past this size; the count reflects the rows kept and a final `truncated: true` is added|
+## Choose the wire format
 
-## Format notes
+| Setting | TOON 4.4 (default) | `.npm_v2 = true` |
+|---|---|---|
+| Uniform nested records | May share nested table headers | Use list form |
+| Object keyed by record ID | May use a keyed table | Preserve ordinary object keys |
+| Leading hash and positive sign | Quote strings such as `#review` and `+123` | These can be bare |
+| Numbers | Preserve signed 64-bit integers | Use JavaScript binary64 number formatting |
 
-- Arrays: primitives inline (`tags[3]: a,b,c`), uniform flat objects tabular (`items[2]{a,b}:` plus rows),
-  anything else a `- ` list. An object list item puts its first field on the hyphen line and aligns
-  the rest under it.
-- Strings are bare unless they would be misread: empty, padded with spaces, containing the delimiter,
-  a comma, colon, quote, backslash, bracket, brace or control character, starting with `- `, or
-  looking like a number, `true`, `false` or `null`. Escapes: `\\ \" \n \r \t`. Any other control
-  byte is written as a space.
-- Keys are bare when they match `[A-Za-z_][A-Za-z0-9_]*`, quoted otherwise (dotted keys too).
-- Numbers are canonical decimal: no exponent, `-0` is `0`, `NaN` and infinities are `null`.
-- No key folding: a single-key nested object stays nested.
+Use the npm option for output going to a 2.3.1 consumer. The compatibility
+tests compare default npm encoding of JSON inputs, including whitespace
+and quoting. The Zig decoder always reads 4.4. A bare leading hash can
+start a comment in that grammar. Use the default encoder when reading the
+document back with this library. Put large identifiers in strings to
+preserve their digits across JavaScript and Zig. Values outside the signed
+64-bit range use floating-point formatting even in the default mode.
 
-## Scope
+## API and ownership
 
-The encoder follows the format's rules for objects, arrays, quoting, delimiters and length markers.
-The decoder reads what the encoder writes, strictly (declared lengths must match, indentation must
-be a multiple of `indent`), and exists so the encoder is checked by round trip. It is not a lenient
-reader of arbitrary TOON from other producers: no path expansion, no inline-object forms beyond what
-this encoder emits.
+- `encodeAlloc` accepts Zig data. Struct fields keep declaration order.
+  Tuples and non-byte slices become arrays. Byte slices and byte arrays
+  become strings. See [the mapping](src/reflect.zig) for optional values,
+  enums, tagged unions and `toonValue`.
+- `encodeValueAlloc` accepts `std.json.Value`. Both allocating encoders
+  return UTF-8 without a final newline. Free the result with the allocator
+  you supplied. `encodeTo` and `encodeValueTo` write the result to a writer
+  and free their temporary buffer.
+- `decode` and `decodeDiag` return a `std.json.Value`. Keep the input
+  bytes and the arena alive while reading it. Free the arena as a unit.
+  Pass a `*toon.Diagnostic` to `decodeDiag` for a message and one-based
+  line number. Zero means the failure has no source line.
+- Both directions use `.indent_size = 2` by default. Pass the same
+  positive value to both. Zero returns `error.InvalidIndent`. Malformed
+  UTF-8 returns `error.InvalidUtf8`. Encoding supports `.delimiter` values
+  `.comma`, `.tab` and `.pipe`. The decoder reads the delimiter from
+  each header. Its defaults are `.strict = true` and `.max_depth = 256`.
+  Invalid syntax returns `error.Syntax`. See [the options](src/shared.zig)
+  for the recoveries available with strict mode disabled.
 
-## Test
+## Verify compatibility
 
-`zig build test`: the format's worked examples, every option, the reflection mapping, and a seeded
-round-trip fuzz over generated values with every delimiter.
+For the optional npm comparison, use Node 24.22.2 and npm with registry
+access from the library root.
 
-## License
+```sh
+zig fmt --check build.zig build.zig.zon src examples test
+zig build test -Doptimize=ReleaseSafe --summary all
+npm ci --prefix test --ignore-scripts --no-audit --no-fund
+zig build parity
+```
 
-MIT
+The [comparison runner](test/parity.mjs) checks each document against the
+pinned npm encoder. It fails on a different byte sequence or result count.
+
+## Upgrade and rollback
+
+This is the first Smithers version. The fork has its own package fingerprint.
+If switching from upstream, record the old revision and dependency hash,
+update the dependency source and pin together, then compare representative
+documents with the 4.4 defaults before enabling the npm option. Callers
+with exhaustive error switches should handle `InvalidIndent`. No stored
+data is migrated. Restore the old dependency and compiler pins to roll back.
+Remove only your disposable checkout and example project for cleanup.
+
+See the [changelog](CHANGELOG.md), [MIT license](LICENSE) and
+[fixture license](test/fixtures/LICENSE).

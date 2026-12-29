@@ -9,9 +9,9 @@ const encode_files = [_][]const u8{
     "objects-keyed", "objects",        "primitives",       "whitespace",
 };
 const decode_files = [_][]const u8{
-    "arrays-nested", "arrays-primitive", "arrays-tabular", "blank-lines",       "comments",
-    "delimiters",    "indentation-errors", "numbers",      "objects-keyed",     "objects",
-    "primitives",    "root-form",        "validation-errors", "whitespace",
+    "arrays-nested", "arrays-primitive",   "arrays-tabular",    "blank-lines",   "comments",
+    "delimiters",    "indentation-errors", "numbers",           "objects-keyed", "objects",
+    "primitives",    "root-form",          "validation-errors", "whitespace",
 };
 
 fn encodeFixture(comptime name: []const u8) []const u8 {

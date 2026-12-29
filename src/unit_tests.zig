@@ -263,3 +263,84 @@ test "round trip over generated values, every delimiter and indent" {
         try testing.expect(std.mem.indexOf(u8, text, " \n") == null);
     }
 }
+
+test "the npm encoder keeps nested rows in list form without changing the default" {
+    const data =
+        \\[{"id":1,"n":{"k":"v"}},{"id":2,"n":{"k":"w"}}]
+    ;
+    const parsed = try std.json.parseFromSlice(toon.Value, testing.allocator, data, .{});
+    defer parsed.deinit();
+    const current = try toon.encodeValueAlloc(testing.allocator, parsed.value, .{});
+    defer testing.allocator.free(current);
+    try testing.expectEqualStrings("[2]{id,n{k}}:\n  1,v\n  2,w", current);
+
+    const legacy = try toon.encodeValueAlloc(testing.allocator, parsed.value, .{ .npm_v2 = true });
+    defer testing.allocator.free(legacy);
+    try testing.expectEqualStrings("[2]:\n  - id: 1\n    n:\n      k: v\n  - id: 2\n    n:\n      k: w", legacy);
+}
+
+test "legacy quoting handles plus signs, leading hashes and Unicode padding" {
+    const data = [_][]const u8{ "#tag", "+123", "01", "\u{a0}x", "x\u{2007}", "x\u{feff}" };
+    const legacy = try enc(data, .{ .npm_v2 = true });
+    defer testing.allocator.free(legacy);
+    try testing.expectEqualStrings("[6]: #tag,+123,\"01\",\"\u{a0}x\",\"x\u{2007}\",\"x\u{feff}\"", legacy);
+    const normal = try enc(data, .{});
+    defer testing.allocator.free(normal);
+    try testing.expect(std.mem.startsWith(u8, normal, "[6]: \"#tag\",\"+123\","));
+}
+
+test "legacy encoding preserves object keys without folding records into a table" {
+    const data = .{ .left = .{ .x = 1 }, .right = .{ .x = 2 } };
+    const text = try enc(data, .{ .npm_v2 = true });
+    defer testing.allocator.free(text);
+    try testing.expectEqualStrings("left:\n  x: 1\nright:\n  x: 2", text);
+}
+
+test "tuples retain field order and scalars in Zig 0.17" {
+    const text = try enc(.{ "first", true, @as(i16, 42) }, .{});
+    defer testing.allocator.free(text);
+    try testing.expectEqualStrings("[3]: first,true,42", text);
+}
+
+fn legacyAllocations(allocator: std.mem.Allocator) !void {
+    const text = try toon.encodeAlloc(allocator, .{
+        .names = [_][]const u8{ "one", "two,\u{a0}", "#three" },
+        .details = .{ .done = false },
+    }, .{ .npm_v2 = true });
+    defer allocator.free(text);
+}
+
+test "legacy encoder releases scratch storage after every allocation failure" {
+    try testing.checkAllAllocationFailures(testing.allocator, legacyAllocations, .{});
+}
+
+test "zero indentation fails before scanning or flattening nested objects" {
+    const a = testing.allocator;
+    const input = "outer:\n  field: 1";
+    var d: toon.Diagnostic = .{ .line = 99 };
+    for ([_]bool{ true, false }) |strict| {
+        try testing.expectError(error.InvalidIndent, toon.decodeDiag(a, input, .{ .indent_size = 0, .strict = strict }, &d));
+        try testing.expectEqual(@as(usize, 0), d.line);
+        try testing.expectEqualStrings("indent_size must be positive", d.message);
+    }
+    try testing.expectError(error.InvalidIndent, toon.decode(a, "", .{ .indent_size = 0 }));
+    try testing.expectError(error.InvalidIndent, enc(.{ .outer = .{ .field = 1 } }, .{ .indent_size = 0 }));
+    try testing.expectError(error.InvalidIndent, toon.encodeValueAlloc(a, .null, .{ .indent_size = 0, .npm_v2 = true }));
+}
+
+test "large literals and typed integers follow the same number formatting rules" {
+    const a = testing.allocator;
+    const literal = try enc(18446744073709551615, .{});
+    defer a.free(literal);
+    const typed = try enc(@as(u64, 18446744073709551615), .{});
+    defer a.free(typed);
+    try testing.expectEqualStrings("18446744073709552000", literal);
+    try testing.expectEqualStrings(literal, typed);
+
+    const native = try enc(9007199254740993, .{});
+    defer a.free(native);
+    const js = try enc(9007199254740993, .{ .npm_v2 = true });
+    defer a.free(js);
+    try testing.expectEqualStrings("9007199254740993", native);
+    try testing.expectEqualStrings("9007199254740992", js);
+}

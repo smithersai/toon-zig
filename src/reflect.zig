@@ -17,8 +17,7 @@ pub fn toValue(arena: Allocator, v: anytype) Allocator.Error!Value {
     switch (@typeInfo(T)) {
         .null, .void, .undefined => return .null,
         .bool => return .{ .bool = v },
-        .comptime_int => return .{ .integer = v },
-        .int => {
+        .int, .comptime_int => {
             if (std.math.cast(i64, v)) |i| return .{ .integer = i };
             return .{ .number_string = try std.fmt.allocPrint(arena, "{d}", .{v}) };
         },
@@ -49,14 +48,14 @@ pub fn toValue(arena: Allocator, v: anytype) Allocator.Error!Value {
             if (@hasDecl(T, "toonValue")) return v.toonValue(arena);
             if (s.is_tuple) {
                 var arr = std.json.Array.init(arena);
-                try arr.ensureTotalCapacity(s.fields.len);
-                inline for (s.fields) |f| arr.appendAssumeCapacity(try toValue(arena, @field(v, f.name)));
+                try arr.ensureTotalCapacity(s.field_names.len);
+                inline for (s.field_names) |name| arr.appendAssumeCapacity(try toValue(arena, @field(v, name)));
                 return .{ .array = arr };
             }
             var obj = std.json.ObjectMap.empty;
-            inline for (s.fields) |f| {
-                if (f.type == void) continue;
-                try obj.put(arena, f.name, try toValue(arena, @field(v, f.name)));
+            inline for (s.field_names, s.field_types) |name, field_type| {
+                if (field_type == void) continue;
+                try obj.put(arena, name, try toValue(arena, @field(v, name)));
             }
             return .{ .object = obj };
         },

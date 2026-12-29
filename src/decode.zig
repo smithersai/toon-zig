@@ -35,6 +35,10 @@ const HeaderParse = union(enum) { header: Header, not_header, invalid };
 
 /// Decode `text`. Everything allocated lives in `arena`; pass an arena and free it whole.
 pub fn decode(arena: Allocator, text: []const u8, opts: shared.DecodeOptions, diag: ?*shared.Diagnostic) DecodeError!Value {
+    if (opts.indent_size == 0) {
+        if (diag) |d| d.* = .{ .message = "indent_size must be positive" };
+        return error.InvalidIndent;
+    }
     if (!std.unicode.utf8ValidateSlice(text)) {
         if (diag) |d| d.* = .{ .message = "ill-formed UTF-8" };
         return error.InvalidUtf8;

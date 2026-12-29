@@ -19,7 +19,9 @@ pub const Delimiter = enum {
 };
 
 pub const EncodeOptions = struct {
-    /// Spaces per indentation level.
+    /// Use @toon-format/toon 2.3.1 default output rules for tabular data and strings.
+    npm_v2: bool = false,
+    /// Spaces per indentation level. Zero returns error.InvalidIndent.
     indent_size: u8 = 2,
     /// The document delimiter: declared in every header and used in inline arrays, rows and
     /// entry rows.
@@ -27,7 +29,7 @@ pub const EncodeOptions = struct {
 };
 
 pub const DecodeOptions = struct {
-    /// Spaces per indentation level.
+    /// Spaces per indentation level. Zero returns error.InvalidIndent.
     indent_size: u8 = 2,
     /// Enforce every condition of the spec's error checklist. With `false` only the five
     /// documented recoveries apply (declared counts, duplicate keys, indentation, blank lines
@@ -44,7 +46,7 @@ pub const Diagnostic = struct {
     message: []const u8 = "",
 };
 
-pub const DecodeError = error{ Syntax, InvalidUtf8, OutOfMemory };
+pub const DecodeError = error{ Syntax, InvalidUtf8, InvalidIndent, OutOfMemory };
 
 /// Trims U+0020 only. Tabs outside their delimiter role and every other Unicode space are content.
 pub fn trimSpaces(value: []const u8) []const u8 {
@@ -125,9 +127,26 @@ pub fn isValidUnquotedKey(key: []const u8) bool {
 
 /// Whether a string value can go out without quotes.
 pub fn isSafeUnquoted(value: []const u8, delim: u8) bool {
+    return isSafeUnquotedFor(value, delim, false);
+}
+
+/// Non-ASCII whitespace removed by ECMAScript String.prototype.trim().
+fn hasTrimmedEdge(value: []const u8) bool {
+    if (value[0] < 128 and value[value.len - 1] < 128) return false;
+    for ([_][]const u8{
+        "\u{a0}",   "\u{1680}", "\u{2000}", "\u{2001}", "\u{2002}", "\u{2003}",
+        "\u{2004}", "\u{2005}", "\u{2006}", "\u{2007}", "\u{2008}", "\u{2009}",
+        "\u{200a}", "\u{2028}", "\u{2029}", "\u{202f}", "\u{205f}", "\u{3000}",
+        "\u{feff}",
+    }) |edge| if (std.mem.startsWith(u8, value, edge) or std.mem.endsWith(u8, value, edge)) return true;
+    return false;
+}
+
+pub fn isSafeUnquotedFor(value: []const u8, delim: u8, npm_v2: bool) bool {
     if (value.len == 0) return false;
     if (value[0] == ' ' or value[0] == '\t' or value[value.len - 1] == ' ' or value[value.len - 1] == '\t') return false;
-    if (isBooleanOrNullLiteral(value) or isNumericLike(value)) return false;
+    if (npm_v2 and hasTrimmedEdge(value)) return false;
+    if (isBooleanOrNullLiteral(value) or ((!npm_v2 or value[0] != '+') and isNumericLike(value))) return false;
     for (value) |c| {
         switch (c) {
             ':', '"', '\\', '[', ']', '{', '}' => return false,
@@ -136,7 +155,7 @@ pub fn isSafeUnquoted(value: []const u8, delim: u8) bool {
         }
         if (c == delim) return false;
     }
-    if (value[0] == '-' or value[0] == '#') return false;
+    if (value[0] == '-' or (!npm_v2 and value[0] == '#')) return false;
     return true;
 }
 

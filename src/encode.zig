@@ -8,12 +8,13 @@ const Allocator = std.mem.Allocator;
 const shared = @import("shared.zig");
 const number = @import("number.zig");
 
-pub const EncodeError = error{InvalidUtf8} || Allocator.Error;
+pub const EncodeError = error{ InvalidUtf8, InvalidIndent } || Allocator.Error;
 
 const FieldNode = struct { name: []const u8, children: ?[]const FieldNode = null };
 
 /// Encode `value`; the caller owns the result.
 pub fn encode(gpa: Allocator, value: Value, opts: shared.EncodeOptions) EncodeError![]u8 {
+    if (opts.indent_size == 0) return error.InvalidIndent;
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     var e = Encoder{ .a = arena_state.allocator(), .opts = opts, .delim = opts.delimiter.char() };
@@ -86,7 +87,12 @@ const Encoder = struct {
         switch (v) {
             .null => try self.put("null"),
             .bool => |b| try self.put(if (b) "true" else "false"),
-            .integer => |i| try self.out.print(self.a, "{d}", .{i}),
+            // JS consumers read JSON numbers as binary64. In the default
+            // format preserve every digit of a native signed integer.
+            .integer => |i| if (self.opts.npm_v2)
+                try self.float(@floatFromInt(i))
+            else
+                try self.out.print(self.a, "{d}", .{i}),
             .float => |f| try self.float(f),
             .number_string => |s| {
                 const f = std.fmt.parseFloat(f64, s) catch return self.put("null");
@@ -104,7 +110,7 @@ const Encoder = struct {
     }
 
     fn string(self: *Encoder, s: []const u8) Allocator.Error!void {
-        if (shared.isSafeUnquoted(s, self.delim)) return self.put(s);
+        if (shared.isSafeUnquotedFor(s, self.delim, self.opts.npm_v2)) return self.put(s);
         try self.quoted(s);
     }
 
@@ -181,13 +187,14 @@ const Encoder = struct {
 
     fn classifyColumn(self: *Encoder, name: []const u8, values: []const Value) Allocator.Error!?FieldNode {
         if (arrayOfPrimitives(values)) return .{ .name = name };
+        if (self.opts.npm_v2) return null;
         for (values) |v| if (v != .object or v.object.count() == 0) return null;
         const children = (try self.extractTabularFields(values)) orelse return null;
         return .{ .name = name, .children = children };
     }
 
     fn extractKeyedTabularFields(self: *Encoder, obj: ObjectMap) Allocator.Error!?[]const FieldNode {
-        if (obj.count() < 2) return null;
+        if (self.opts.npm_v2 or obj.count() < 2) return null;
         const vals = obj.values();
         for (vals) |v| if (v != .object or v.object.count() == 0) return null;
         return self.extractTabularFields(vals);

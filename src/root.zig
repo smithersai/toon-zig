@@ -5,6 +5,9 @@
 //! Implements toon-spec 4.4 (https://github.com/toon-format/spec): the encoder and a strict
 //! decoder with the spec's non-strict recoveries, checked against the spec's conformance fixtures.
 //!
+//! Set EncodeOptions.npm_v2 for @toon-format/toon 2.3.1 output.
+//! The decoder always uses the 4.4 grammar.
+//!
 //!     const toon = @import("toon");
 //!     const text = try toon.encodeAlloc(alloc, .{ .id = 1, .tags = &.{ "a", "b" } }, .{});
 //!     defer alloc.free(text);
@@ -52,8 +55,8 @@ pub fn encodeTo(w: *std.Io.Writer, alloc: Allocator, v: anytype, opts: EncodeOpt
     try w.writeAll(text);
 }
 
-/// Decode TOON text. All allocations go to `arena`; free it whole. On `error.Syntax`, pass a
-/// `Diagnostic` to `decodeDiag` to learn the line and reason.
+/// Decode TOON text. Keep both the input and arena alive while using the result.
+/// Use `decodeDiag` for a line number and an explanation of syntax errors.
 pub fn decode(arena: Allocator, text: []const u8, opts: DecodeOptions) DecodeError!Value {
     return @import("decode.zig").decode(arena, text, opts, null);
 }
