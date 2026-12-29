@@ -344,3 +344,62 @@ test "large literals and typed integers follow the same number formatting rules"
     try testing.expectEqualStrings("9007199254740993", native);
     try testing.expectEqualStrings("9007199254740992", js);
 }
+
+test "equality keeps adjacent integers distinct beyond binary64 precision" {
+    const even: toon.Value = .{ .integer = 9007199254740992 };
+    const odd: toon.Value = .{ .integer = 9007199254740993 };
+    const decimal: toon.Value = .{ .number_string = "9007199254740993" };
+    const rounded: toon.Value = .{ .float = 9007199254740992.0 };
+    try testing.expect(!toon.eql(even, odd));
+    try testing.expect(!toon.eql(odd, rounded));
+    try testing.expect(!toon.eql(rounded, decimal));
+    try testing.expect(toon.eql(decimal, odd));
+    try testing.expect(toon.eql(rounded, even));
+    try testing.expect(toon.eql(.{ .number_string = "3e0" }, .{ .integer = 3 }));
+    try testing.expect(!toon.eql(.{ .number_string = "bad" }, .{ .integer = 0 }));
+    try testing.expect(!toon.eql(.{ .integer = std.math.maxInt(i64) }, .{ .float = 0x1p63 }));
+    try testing.expect(toon.eql(.{ .integer = std.math.minInt(i64) }, .{ .float = -0x1p63 }));
+}
+
+test "diagnostics identify malformed headers, escapes, and indentation" {
+    const Case = struct { source: []const u8, line: usize, reason: []const u8 };
+    for ([_]Case{
+        .{ .source = "hello\nkey: val", .line = 1, .reason = "top-level document must start with a key-value or array-header line" },
+        .{ .source = "a: 1\n  b: 2", .line = 2, .reason = "over-indented line" },
+        .{ .source = "ok: 1\nbad[1]{x: 4", .line = 2, .reason = "invalid array header" },
+        .{ .source = "x: \"abc\\q\"", .line = 1, .reason = "invalid escape sequence" },
+        .{ .source = "a: 1\nb: \"x", .line = 2, .reason = "unterminated string" },
+    }) |case| {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        var diag: toon.Diagnostic = .{};
+        try testing.expectError(error.Syntax, toon.decodeDiag(arena.allocator(), case.source, .{}, &diag));
+        try testing.expectEqual(case.line, diag.line);
+        try testing.expectEqualStrings(case.reason, diag.message);
+    }
+}
+
+test "relaxed row indentation and colons in the final column" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const input = "rows[1]{n,time}:\n\t\t1,12:45";
+    try testing.expectError(error.Syntax, toon.decode(a, input, .{}));
+    const decoded = try toon.decode(a, input, .{ .strict = false });
+    const row = decoded.object.get("rows").?.array.items[0].object;
+    try testing.expectEqualStrings("12:45", row.get("time").?.string);
+    try testing.expectError(error.Syntax, toon.decode(a, "rows[1]{n,time}:\n  other: 1,12", .{}));
+}
+
+test "preserve a leading byte order mark and non-ASCII text" {
+    const text = try enc("\u{feff}value", .{});
+    defer testing.allocator.free(text);
+    try testing.expectEqualStrings("\"\u{feff}value\"", text);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const decoded = try toon.decode(arena.allocator(), text, .{});
+    try testing.expectEqualStrings("\u{feff}value", decoded.string);
+    const npm = try enc("雪", .{ .npm_v2 = true });
+    defer testing.allocator.free(npm);
+    try testing.expectEqualStrings("雪", npm);
+}

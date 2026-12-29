@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Compare signed 64-bit integers exactly in `eql`, even when comparing with a float.
+  Previously, 9007199254740992 and 9007199254740993 compared equal.
+
 ## 0.1.1
 
 First Smithers package, based on jaenster/toon at b4c4988.

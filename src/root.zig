@@ -92,11 +92,17 @@ pub fn eql(a: Value, b: Value) bool {
     }
 }
 
-fn num(v: Value) ?f64 {
+// Use a common comparison type wide enough for every i64 and f64.
+// Converting integers to f64 first collapses adjacent values above 2^53.
+fn num(v: Value) ?f128 {
     return switch (v) {
         .integer => |i| @floatFromInt(i),
         .float => |f| f,
-        .number_string => |s| std.fmt.parseFloat(f64, s) catch null,
+        .number_string => |s| blk: {
+            if (std.fmt.parseInt(i64, s, 10)) |i| break :blk @floatFromInt(i) else |_| {}
+            const parsed = std.fmt.parseFloat(f64, s) catch return null;
+            break :blk parsed;
+        },
         else => null,
     };
 }

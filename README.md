@@ -8,6 +8,8 @@ This is the Smithers fork of [jaenster/toon](https://github.com/jaenster/toon/tr
 It keeps the 4.4 format by default and adds an encoder option for consumers
 of [@toon-format/toon 2.3.1](https://www.npmjs.com/package/@toon-format/toon/v/2.3.1).
 
+The first Zig build with an empty cache can take a couple of minutes.
+
 ## Try the encoder
 
 Use Git and Zig 0.17.1 on Linux x86-64 with a writable Zig cache. The
@@ -29,6 +31,10 @@ native API and the upstream [4.4 fixtures](test/fixtures/SOURCE).
   build,true
   #review,false
 ```
+
+`toon.eql` compares signed 64-bit integers exactly. A floating-point input
+may have lost precision before reaching the library. The npm encoder still
+rounds numbers to the JavaScript representation.
 
 ## Use the default format from a consumer
 
